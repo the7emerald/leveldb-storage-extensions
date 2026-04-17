@@ -1165,6 +1165,21 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
   return s;
 }
 
+Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key, const Slice& end_key,
+              std::vector<std::pair<std::string, std::string>>* result) {
+  result->clear();
+  if (user_comparator()->Compare(start_key, end_key) >= 0) {
+    return Status::OK();
+  }
+  Iterator* it = NewIterator(options);
+  for(it->Seek(start_key);it->Valid() && user_comparator()->Compare(it->key(), end_key) < 0;it->Next()) {
+    result->emplace_back(it->key().ToString(), it->value().ToString());
+  }
+  Status iteratorStatus=it->status();
+  delete it;
+  return iteratorStatus;
+}
+
 Iterator* DBImpl::NewIterator(const ReadOptions& options) {
   SequenceNumber latest_snapshot;
   uint32_t seed;
