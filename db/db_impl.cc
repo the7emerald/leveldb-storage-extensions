@@ -42,12 +42,13 @@ const int kNumNonTableCacheFiles = 10;
 // Information kept for every waiting writer
 struct DBImpl::Writer {
   explicit Writer(port::Mutex* mu)
-      : batch(nullptr), sync(false), done(false), cv(mu) {}
+      : batch(nullptr), sync(false), done(false), cv(mu), stall_writer_queue(false) {}
 
   Status status;
   WriteBatch* batch;
   bool sync;
   bool done;
+  bool stall_writer_queue;
   port::CondVar cv;
 };
 
@@ -1218,11 +1219,96 @@ Status DBImpl::Delete(const WriteOptions& options, const Slice& key) {
   return DB::Delete(options, key);
 }
 
+Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
+                           const Slice& end_key) {
+  // invalid range -- no key fits within the range and thus no deletion needed
+  if (user_comparator()->Compare(start_key, end_key) >= 0) {
+    return Status::OK();
+  }
+
+  //create a wrtier object to push to the queue
+  Writer w(&mutex_);
+  w.batch = nullptr;
+  w.sync = options.sync;
+  w.done = false;
+  w.stall_writer_queue = true;
+
+  mutex_.Lock();
+  writers_.push_back(&w);
+  while (!w.done && &w != writers_.front()) {
+    w.cv.Wait();
+  }
+  if (w.done) {
+    mutex_.Unlock();
+    return w.status;
+  }
+
+  // unlock so that scan can get hold of the lock -- u get a deadlock if u dont leave the lock here
+  mutex_.Unlock();
+
+  // Do the scan and get the keys.
+  std::vector<std::pair<std::string, std::string>> scan_result;
+  Status status = Scan(ReadOptions(), start_key, end_key, &scan_result);
+  //create a write batch
+  WriteBatch batch;
+  if (status.ok()) {
+    for (const auto& kv : scan_result) {
+      batch.Delete(Slice(kv.first)); //add all deletes to the batch
+    }
+  }
+
+  mutex_.Lock();
+  //make sure that out writer is at the front
+  assert(!writers_.empty());
+  assert(writers_.front() == &w);
+
+  //code of the Write function
+  if (status.ok() && WriteBatchInternal::Count(&batch) > 0) {
+    status = MakeRoomForWrite(false);
+    uint64_t last_sequence = versions_->LastSequence();
+    WriteBatchInternal::SetSequence(&batch, last_sequence + 1);
+    last_sequence += WriteBatchInternal::Count(&batch);
+    {
+      mutex_.Unlock();
+      status = log_->AddRecord(WriteBatchInternal::Contents(&batch));
+      bool sync_error = false;
+      if (status.ok() && options.sync) {
+        status = logfile_->Sync();
+        if (!status.ok()) {
+          sync_error = true;
+        }
+      }
+      if (status.ok()) {
+        status = WriteBatchInternal::InsertInto(&batch, mem_);
+      }
+      mutex_.Lock();
+      if (sync_error) {
+        RecordBackgroundError(status);
+      }
+    }
+    versions_->SetLastSequence(last_sequence);
+  }
+  //retire our current delet range writer -- no nned of while loop
+  Writer* ready = writers_.front();
+  writers_.pop_front();
+  assert(ready == &w); //since we only added on writer -- this must hold
+  ready->status = status;
+  ready->done = true;
+
+  if (!writers_.empty()) {
+    writers_.front()->cv.Signal();
+  }
+
+  mutex_.Unlock();
+  return status;
+}
+
 Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   Writer w(&mutex_);
   w.batch = updates;
   w.sync = options.sync;
   w.done = false;
+  w.stall_writer_queue = false;
 
   MutexLock l(&mutex_);
   writers_.push_back(&w);
@@ -1315,6 +1401,9 @@ WriteBatch* DBImpl::BuildBatchGroup(Writer** last_writer) {
   ++iter;  // Advance past "first"
   for (; iter != writers_.end(); ++iter) {
     Writer* w = *iter;
+    if (w->stall_writer_queue) {
+      break;
+    }
     if (w->sync && !first->sync) {
       // Do not include a sync write into a batch handled by a non-sync write.
       break;
@@ -1511,6 +1600,10 @@ Status DB::Delete(const WriteOptions& opt, const Slice& key) {
   WriteBatch batch;
   batch.Delete(key);
   return Write(opt, &batch);
+}
+
+Status DB::DeleteRange(const WriteOptions& opt, const Slice& start_key, const Slice& end_key) {
+  return Status::NotSupported("Yet to implement");
 }
 
 DB::~DB() = default;

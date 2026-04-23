@@ -351,6 +351,10 @@ class DBTest : public testing::Test {
 
   Status Delete(const std::string& k) { return db_->Delete(WriteOptions(), k); }
 
+  Status DeleteRange(const std::string& start_key, const std::string& end_key) {
+    return db_->DeleteRange(WriteOptions(), start_key, end_key);
+  }
+
   std::string Get(const std::string& k, const Snapshot* snapshot = nullptr) {
     ReadOptions options;
     options.snapshot = snapshot;
@@ -2119,6 +2123,10 @@ class ModelDB : public DB {
   }
   Status Delete(const WriteOptions& o, const Slice& key) override {
     return DB::Delete(o, key);
+  }
+  Status DeleteRange(const WriteOptions& o, const Slice& start_key,
+                     const Slice& end_key) override {
+    return DB::DeleteRange(o, start_key, end_key);
   }
   Status Get(const ReadOptions& options, const Slice& key,
              std::string* value) override {
