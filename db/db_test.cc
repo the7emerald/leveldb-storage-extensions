@@ -4,25 +4,27 @@
 
 #include "leveldb/db.h"
 
-#include <atomic>
-#include <cinttypes>
-#include <string>
-
-#include "gtest/gtest.h"
 #include "db/db_impl.h"
 #include "db/filename.h"
 #include "db/version_set.h"
 #include "db/write_batch_internal.h"
+#include <atomic>
+#include <cinttypes>
+#include <string>
+
 #include "leveldb/cache.h"
 #include "leveldb/env.h"
 #include "leveldb/filter_policy.h"
 #include "leveldb/table.h"
+
 #include "port/port.h"
 #include "port/thread_annotations.h"
 #include "util/hash.h"
 #include "util/logging.h"
 #include "util/mutexlock.h"
 #include "util/testutil.h"
+
+#include "gtest/gtest.h"
 
 namespace leveldb {
 
@@ -2128,14 +2130,15 @@ class ModelDB : public DB {
                      const Slice& end_key) override {
     return DB::DeleteRange(o, start_key, end_key);
   }
+  Status ForceFullCompaction() override { return Status::OK(); }
   Status Get(const ReadOptions& options, const Slice& key,
              std::string* value) override {
     assert(false);  // Not implemented
     return Status::NotFound(key);
   }
-  Status Scan(const ReadOptions& options, const Slice& start_key,
-              const Slice& end_key,
-              std::vector<std::pair<std::string, std::string>>* result) override {
+  Status Scan(
+      const ReadOptions& options, const Slice& start_key, const Slice& end_key,
+      std::vector<std::pair<std::string, std::string>>* result) override {
     assert(false);  // Not implemented
     return Status::NotFound(start_key);
   }
