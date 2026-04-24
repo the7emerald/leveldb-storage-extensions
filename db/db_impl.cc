@@ -4,14 +4,6 @@
 
 #include "db/db_impl.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cstdint>
-#include <cstdio>
-#include <set>
-#include <string>
-#include <vector>
-
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
@@ -22,11 +14,21 @@
 #include "db/table_cache.h"
 #include "db/version_set.h"
 #include "db/write_batch_internal.h"
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include "leveldb/db.h"
 #include "leveldb/env.h"
 #include "leveldb/status.h"
 #include "leveldb/table.h"
 #include "leveldb/table_builder.h"
+
 #include "port/port.h"
 #include "table/block.h"
 #include "table/merger.h"
@@ -42,7 +44,11 @@ const int kNumNonTableCacheFiles = 10;
 // Information kept for every waiting writer
 struct DBImpl::Writer {
   explicit Writer(port::Mutex* mu)
-      : batch(nullptr), sync(false), done(false), cv(mu), stall_writer_queue(false) {}
+      : batch(nullptr),
+        sync(false),
+        done(false),
+        cv(mu),
+        stall_writer_queue(false) {}
 
   Status status;
   WriteBatch* batch;
@@ -148,7 +154,9 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname)
       background_compaction_scheduled_(false),
       manual_compaction_(nullptr),
       versions_(new VersionSet(dbname_, &options_, table_cache_,
-                               &internal_comparator_)) {}
+                               &internal_comparator_)),
+      force_compaction_in_progress_(false),
+      force_compaction_done_signal(&mutex) {}
 
 DBImpl::~DBImpl() {
   // Wait for background work to finish.
@@ -1034,11 +1042,14 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
 
   CompactionStats stats;
   stats.micros = env_->NowMicros() - start_micros - imm_micros;
+  stats.num_compactions = 1;
   for (int which = 0; which < 2; which++) {
+    stats.num_input_files += compact->compaction->num_input_files(which);
     for (int i = 0; i < compact->compaction->num_input_files(which); i++) {
       stats.bytes_read += compact->compaction->input(which, i)->file_size;
     }
   }
+  stats.num_output_files = static_cast<int64_t>(compact->outputs.size());
   for (size_t i = 0; i < compact->outputs.size(); i++) {
     stats.bytes_written += compact->outputs[i].file_size;
   }
@@ -1085,6 +1096,7 @@ Iterator* DBImpl::NewInternalIterator(const ReadOptions& options,
                                       SequenceNumber* latest_snapshot,
                                       uint32_t* seed) {
   mutex_.Lock();
+  WaitOngoingForceCOmpactionActive();
   *latest_snapshot = versions_->LastSequence();
 
   // Collect together all needed child iterators
@@ -1123,6 +1135,7 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
                    std::string* value) {
   Status s;
   MutexLock l(&mutex_);
+  WaitOngoingForceCOmpactionActive();
   SequenceNumber snapshot;
   if (options.snapshot != nullptr) {
     snapshot =
@@ -1166,17 +1179,20 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
   return s;
 }
 
-Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key, const Slice& end_key,
-              std::vector<std::pair<std::string, std::string>>* result) {
+Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key,
+                    const Slice& end_key,
+                    std::vector<std::pair<std::string, std::string>>* result) {
   result->clear();
   if (user_comparator()->Compare(start_key, end_key) >= 0) {
     return Status::OK();
   }
   Iterator* it = NewIterator(options);
-  for(it->Seek(start_key);it->Valid() && user_comparator()->Compare(it->key(), end_key) < 0;it->Next()) {
+  for (it->Seek(start_key);
+       it->Valid() && user_comparator()->Compare(it->key(), end_key) < 0;
+       it->Next()) {
     result->emplace_back(it->key().ToString(), it->value().ToString());
   }
-  Status iteratorStatus=it->status();
+  Status iteratorStatus = it->status();
   delete it;
   return iteratorStatus;
 }
@@ -1226,7 +1242,7 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
     return Status::OK();
   }
 
-  //create a wrtier object to push to the queue
+  // create a wrtier object to push to the queue
   Writer w(&mutex_);
   w.batch = nullptr;
   w.sync = options.sync;
@@ -1243,26 +1259,27 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
     return w.status;
   }
 
-  // unlock so that scan can get hold of the lock -- u get a deadlock if u dont leave the lock here
+  // unlock so that scan can get hold of the lock -- u get a deadlock if u dont
+  // leave the lock here
   mutex_.Unlock();
 
   // Do the scan and get the keys.
   std::vector<std::pair<std::string, std::string>> scan_result;
   Status status = Scan(ReadOptions(), start_key, end_key, &scan_result);
-  //create a write batch
+  // create a write batch
   WriteBatch batch;
   if (status.ok()) {
     for (const auto& kv : scan_result) {
-      batch.Delete(Slice(kv.first)); //add all deletes to the batch
+      batch.Delete(Slice(kv.first));  // add all deletes to the batch
     }
   }
 
   mutex_.Lock();
-  //make sure that out writer is at the front
+  // make sure that out writer is at the front
   assert(!writers_.empty());
   assert(writers_.front() == &w);
 
-  //code of the Write function
+  // code of the Write function
   if (status.ok() && WriteBatchInternal::Count(&batch) > 0) {
     status = MakeRoomForWrite(false);
     uint64_t last_sequence = versions_->LastSequence();
@@ -1288,10 +1305,10 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
     }
     versions_->SetLastSequence(last_sequence);
   }
-  //retire our current delet range writer -- no nned of while loop
+  // retire our current delet range writer -- no nned of while loop
   Writer* ready = writers_.front();
   writers_.pop_front();
-  assert(ready == &w); //since we only added on writer -- this must hold
+  assert(ready == &w);  // since we only added on writer -- this must hold
   ready->status = status;
   ready->done = true;
 
@@ -1434,6 +1451,7 @@ WriteBatch* DBImpl::BuildBatchGroup(Writer** last_writer) {
 // REQUIRES: this thread is currently at the front of the writer queue
 Status DBImpl::MakeRoomForWrite(bool force) {
   mutex_.AssertHeld();
+  WaitOngoingForceCOmpactionActive();
   assert(!writers_.empty());
   bool allow_delay = !force;
   Status s;
@@ -1602,7 +1620,8 @@ Status DB::Delete(const WriteOptions& opt, const Slice& key) {
   return Write(opt, &batch);
 }
 
-Status DB::DeleteRange(const WriteOptions& opt, const Slice& start_key, const Slice& end_key) {
+Status DB::DeleteRange(const WriteOptions& opt, const Slice& start_key,
+                       const Slice& end_key) {
   return Status::NotSupported("Yet to implement");
 }
 
@@ -1683,5 +1702,130 @@ Status DestroyDB(const std::string& dbname, const Options& options) {
   }
   return result;
 }
+void DBImpl::WaitOngoingForceCOmpactionActive() {
+  mutex_.AssertHeld();
+  while (force_compaction_in_progress_ &&
+         compaction_owner_thread_ != std::this_thread::get_id()) {
+    force_compaction_done_signal_.Wait();
+  }
+}
+Status DBImpl::ForceFullCompaction() {
+  Writer w(&mutex_);
+  w.batch = nullptr;
+  w.sync = false;
+  w.done = false;
+  w.stall_writer_queue = true;
 
+  mutex_.Lock();
+  writers_.push_back(&w);
+  while (!w.done && &w != writers_.front()) {
+    w.cv.Wait();
+  }
+  if (w.done) {
+    mutex_.Unlock();
+    return w.status;
+  }
+
+  force_compaction_in_progress_ = true;
+  compaction_owner_thread_ = std::this_thread::get_id();
+
+  CompactionStats before[config::kNumLevels];
+  for (int i = 0; i < config::kNumLevels; i++) {
+    before[i] = stats_[i];
+  }
+
+  assert(!writers_.empty());
+  assert(writers_.front() == &w);
+  writers_.pop_front();
+  if (!writers_.empty()) {
+    writers_.front()->cv.Signal();
+  }
+  mutex_.Unlock();
+
+  auto release = [this]() {
+    MutexLock l(&mutex_);
+    force_compaction_in_progress_ = false;
+    compaction_owner_thread_ = std::thread::id();
+    force_compaction_done_signal_.SignalAll();
+  };
+
+  Status s = TEST_CompactMemTable();
+  if (!s.ok()) {
+    release();
+    return s;
+  }
+
+  for (int level = 0; level + 1 < config::kNumLevels; level++) {
+    bool to_do_compaction = false;
+    bool stop_down = false;
+    {
+      MutexLock l(&mutex_);
+      int files_here = versions_->NumLevelFiles(level);
+      if (files_here == 0) {
+        continue;
+      }
+      bool any_data_below = false;
+      for (int L = level + 1; L < config::kNumLevels; L++) {
+        if (versions_->NumLevelFiles(L) > 0) {
+          any_data_below = true;
+          break;
+        }
+      }
+      if (any_data_below) {
+        to_do_compaction = true;
+      } else if (level == 0 && files_here > 1) {
+        to_do_compaction = true;
+      } else {
+        stop_down = true;
+      }
+    }
+    if (stop_down) break;
+    if (!to_do_compaction) continue;
+
+    TEST_CompactRange(level, nullptr, nullptr);
+
+    Status err;
+    {
+      MutexLock l(&mutex_);
+      if (!bg_error_.ok()) err = bg_error_;
+    }
+    if (!err.ok()) {
+      release();
+      return err;
+    }
+  }
+
+  CompactionStats total;
+  std::fprintf(stderr, "\nForced Compaction Stats\n");
+  {
+    MutexLock l(&mutex_);
+    for (int i = 0; i < config::kNumLevels; i++) {
+      CompactionStats change;
+      change.micros = stats_[i].micros - before[i].micros;
+      change.bytes_read = stats_[i].bytes_read - before[i].bytes_read;
+      change.bytes_written = stats_[i].bytes_written - before[i].bytes_written;
+      change.num_compactions =
+          stats_[i].num_compactions - before[i].num_compactions;
+      change.num_input_files =
+          stats_[i].num_input_files - before[i].num_input_files;
+      change.num_output_files =
+          stats_[i].num_output_files - before[i].num_output_files;
+      total.Add(change);
+    }
+  }
+  std::fprintf(stderr, "Number of compactions executed: %lld\n",
+               static_cast<long long>(total.num_compactions));
+  std::fprintf(stderr, "Number of input files: %lld\n",
+               static_cast<long long>(total.num_input_files));
+  std::fprintf(stderr, "Number of output files: %lld\n",
+               static_cast<long long>(total.num_output_files));
+  std::fprintf(stderr, "Total bytes read during compaction: %lld\n",
+               static_cast<long long>(total.bytes_read));
+  std::fprintf(stderr, "Total bytes written during compaction: %lld\n",
+               static_cast<long long>(total.bytes_written));
+  std::fprintf(stderr, "\n\n");
+
+  release();
+  return Status::OK();
+}
 }  // namespace leveldb
