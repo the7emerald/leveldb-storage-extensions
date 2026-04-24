@@ -156,7 +156,7 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname)
       versions_(new VersionSet(dbname_, &options_, table_cache_,
                                &internal_comparator_)),
       force_compaction_in_progress_(false),
-      force_compaction_done_signal(&mutex) {}
+      force_compaction_done_signal_(&mutex_) {}
 
 DBImpl::~DBImpl() {
   // Wait for background work to finish.
