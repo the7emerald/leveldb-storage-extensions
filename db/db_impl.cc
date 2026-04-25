@@ -1250,6 +1250,7 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
   w.stall_writer_queue = true;
 
   mutex_.Lock();
+  WaitOngoingForceCOmpactionActive();
   writers_.push_back(&w);
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
@@ -1326,8 +1327,8 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   w.sync = options.sync;
   w.done = false;
   w.stall_writer_queue = false;
-
   MutexLock l(&mutex_);
+  WaitOngoingForceCOmpactionActive();
   writers_.push_back(&w);
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
@@ -1451,7 +1452,6 @@ WriteBatch* DBImpl::BuildBatchGroup(Writer** last_writer) {
 // REQUIRES: this thread is currently at the front of the writer queue
 Status DBImpl::MakeRoomForWrite(bool force) {
   mutex_.AssertHeld();
-  WaitOngoingForceCOmpactionActive();
   assert(!writers_.empty());
   bool allow_delay = !force;
   Status s;
@@ -1718,6 +1718,8 @@ Status DBImpl::ForceFullCompaction() {
 
   mutex_.Lock();
   writers_.push_back(&w);
+  force_compaction_in_progress_ = true;
+  compaction_owner_thread_ = std::this_thread::get_id();
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
   }
@@ -1725,9 +1727,6 @@ Status DBImpl::ForceFullCompaction() {
     mutex_.Unlock();
     return w.status;
   }
-
-  force_compaction_in_progress_ = true;
-  compaction_owner_thread_ = std::this_thread::get_id();
 
   CompactionStats before[config::kNumLevels];
   for (int i = 0; i < config::kNumLevels; i++) {
@@ -1748,51 +1747,17 @@ Status DBImpl::ForceFullCompaction() {
     compaction_owner_thread_ = std::thread::id();
     force_compaction_done_signal_.SignalAll();
   };
+  // removed extra loop- ambar fix
+  CompactRange(nullptr, nullptr);
 
-  Status s = TEST_CompactMemTable();
+  Status s;
+  {
+    MutexLock l(&mutex_);
+    if (!bg_error_.ok()) s = bg_error_;
+  }
   if (!s.ok()) {
     release();
     return s;
-  }
-
-  for (int level = 0; level + 1 < config::kNumLevels; level++) {
-    bool to_do_compaction = false;
-    bool stop_down = false;
-    {
-      MutexLock l(&mutex_);
-      int files_here = versions_->NumLevelFiles(level);
-      if (files_here == 0) {
-        continue;
-      }
-      bool any_data_below = false;
-      for (int L = level + 1; L < config::kNumLevels; L++) {
-        if (versions_->NumLevelFiles(L) > 0) {
-          any_data_below = true;
-          break;
-        }
-      }
-      if (any_data_below) {
-        to_do_compaction = true;
-      } else if (level == 0 && files_here > 1) {
-        to_do_compaction = true;
-      } else {
-        stop_down = true;
-      }
-    }
-    if (stop_down) break;
-    if (!to_do_compaction) continue;
-
-    TEST_CompactRange(level, nullptr, nullptr);
-
-    Status err;
-    {
-      MutexLock l(&mutex_);
-      if (!bg_error_.ok()) err = bg_error_;
-    }
-    if (!err.ok()) {
-      release();
-      return err;
-    }
   }
 
   CompactionStats total;
