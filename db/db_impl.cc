@@ -1249,14 +1249,13 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
   w.done = false;
   w.stall_writer_queue = true;
 
-  mutex_.Lock();
+  MutexLock l(&mutex_);
   WaitOngoingForceCOmpactionActive();
   writers_.push_back(&w);
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
   }
   if (w.done) {
-    mutex_.Unlock();
     return w.status;
   }
 
@@ -1317,7 +1316,6 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
     writers_.front()->cv.Signal();
   }
 
-  mutex_.Unlock();
   return status;
 }
 
@@ -1622,7 +1620,7 @@ Status DB::Delete(const WriteOptions& opt, const Slice& key) {
 
 Status DB::DeleteRange(const WriteOptions& opt, const Slice& start_key,
                        const Slice& end_key) {
-  return Status::NotSupported("Yet to implement");
+  return Status::NotSupported("Implemennted in DBImpl::DeleteRange");
 }
 
 DB::~DB() = default;
@@ -1716,7 +1714,15 @@ Status DBImpl::ForceFullCompaction() {
   w.done = false;
   w.stall_writer_queue = true;
 
+  auto release = [this]() {
+    MutexLock l(&mutex_);
+    force_compaction_in_progress_ = false;
+    compaction_owner_thread_ = std::thread::id();
+    force_compaction_done_signal_.SignalAll();
+  };
+
   mutex_.Lock();
+  WaitOngoingForceCOmpactionActive();
   writers_.push_back(&w);
   force_compaction_in_progress_ = true;
   compaction_owner_thread_ = std::this_thread::get_id();
@@ -1725,6 +1731,7 @@ Status DBImpl::ForceFullCompaction() {
   }
   if (w.done) {
     mutex_.Unlock();
+    release();
     return w.status;
   }
 
@@ -1741,13 +1748,7 @@ Status DBImpl::ForceFullCompaction() {
   }
   mutex_.Unlock();
 
-  auto release = [this]() {
-    MutexLock l(&mutex_);
-    force_compaction_in_progress_ = false;
-    compaction_owner_thread_ = std::thread::id();
-    force_compaction_done_signal_.SignalAll();
-  };
-  // removed extra loop- ambar fix
+  // removed extra loop
   CompactRange(nullptr, nullptr);
 
   Status s;
