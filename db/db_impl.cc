@@ -551,6 +551,10 @@ Status DBImpl::WriteLevel0Table(MemTable* mem, VersionEdit* edit,
   CompactionStats stats;
   stats.micros = env_->NowMicros() - start_micros;
   stats.bytes_written = meta.file_size;
+  if (meta.file_size > 0) {
+    stats.num_compactions = 1;
+    stats.num_output_files = 1;
+  }
   stats_[level].Add(stats);
   return s;
 }
@@ -1096,7 +1100,6 @@ Iterator* DBImpl::NewInternalIterator(const ReadOptions& options,
                                       SequenceNumber* latest_snapshot,
                                       uint32_t* seed) {
   mutex_.Lock();
-  WaitOngoingForceCOmpactionActive();
   *latest_snapshot = versions_->LastSequence();
 
   // Collect together all needed child iterators
