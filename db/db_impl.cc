@@ -4,6 +4,15 @@
 
 #include "db/db_impl.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
@@ -14,21 +23,11 @@
 #include "db/table_cache.h"
 #include "db/version_set.h"
 #include "db/write_batch_internal.h"
-#include <algorithm>
-#include <atomic>
-#include <cstdint>
-#include <cstdio>
-#include <set>
-#include <string>
-#include <thread>
-#include <vector>
-
 #include "leveldb/db.h"
 #include "leveldb/env.h"
 #include "leveldb/status.h"
 #include "leveldb/table.h"
 #include "leveldb/table_builder.h"
-
 #include "port/port.h"
 #include "table/block.h"
 #include "table/merger.h"
@@ -1181,7 +1180,7 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
   current->Unref();
   return s;
 }
-
+//function which scans through the databse for a range of keys
 Status DBImpl::ScanImpl(
     const ReadOptions& options, const Slice& start_key, const Slice& end_key,
     std::vector<std::pair<std::string, std::string>>* result) {
@@ -1189,6 +1188,7 @@ Status DBImpl::ScanImpl(
   if (user_comparator()->Compare(start_key, end_key) >= 0) {
     return Status::OK();
   }
+  //use new iterator to scan with consistensy -- newiterator takes care of snapshots
   Iterator* it = NewIterator(options);
   for (it->Seek(start_key);
        it->Valid() && user_comparator()->Compare(it->key(), end_key) < 0;
@@ -1199,7 +1199,7 @@ Status DBImpl::ScanImpl(
   delete it;
   return iteratorStatus;
 }
-
+//fontend API -- blocks during FCC
 Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key,
                     const Slice& end_key,
                     std::vector<std::pair<std::string, std::string>>* result) {
@@ -1248,6 +1248,7 @@ Status DBImpl::Delete(const WriteOptions& options, const Slice& key) {
   return DB::Delete(options, key);
 }
 
+//deletes range of keys
 Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
                            const Slice& end_key) {
   // invalid range -- no key fits within the range and thus no deletion needed
@@ -1337,7 +1338,7 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   w.batch = updates;
   w.sync = options.sync;
   w.done = false;
-  w.stall_writer_queue = false;
+  w.stall_writer_queue = false; //new adddition for stalled writers
   MutexLock l(&mutex_);
   WaitOngoingForceCompactionActive();
   writers_.push_back(&w);
@@ -1430,7 +1431,7 @@ WriteBatch* DBImpl::BuildBatchGroup(Writer** last_writer) {
   ++iter;  // Advance past "first"
   for (; iter != writers_.end(); ++iter) {
     Writer* w = *iter;
-    if (w->stall_writer_queue) {
+    if (w->stall_writer_queue) { //dont let stalled writers to be batched
       break;
     }
     if (w->sync && !first->sync) {
@@ -1720,12 +1721,13 @@ void DBImpl::WaitOngoingForceCompactionActive() {
     force_compaction_done_signal_.Wait();
   }
 }
+//FCC API
 Status DBImpl::ForceFullCompaction() {
   Writer w(&mutex_);
   w.batch = nullptr;
   w.sync = false;
   w.done = false;
-  w.stall_writer_queue = true;
+  w.stall_writer_queue = true;//stall the queue
 
   auto release = [this]() {
     MutexLock l(&mutex_);
@@ -1748,7 +1750,7 @@ Status DBImpl::ForceFullCompaction() {
     return w.status;
   }
 
-  CompactionStats before[config::kNumLevels];
+  CompactionStats before[config::kNumLevels]; //record the origianl stats
   for (int i = 0; i < config::kNumLevels; i++) {
     before[i] = stats_[i];
   }
@@ -1778,6 +1780,7 @@ Status DBImpl::ForceFullCompaction() {
   std::fprintf(stderr, "\nForced Compaction Stats\n");
   {
     MutexLock l(&mutex_);
+    //get the stats for the comcpactions
     for (int i = 0; i < config::kNumLevels; i++) {
       CompactionStats change;
       change.micros = stats_[i].micros - before[i].micros;
