@@ -1138,7 +1138,7 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
                    std::string* value) {
   Status s;
   MutexLock l(&mutex_);
-  WaitOngoingForceCOmpactionActive();
+  WaitOngoingForceCompactionActive();
   SequenceNumber snapshot;
   if (options.snapshot != nullptr) {
     snapshot =
@@ -1253,7 +1253,7 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
   w.stall_writer_queue = true;
 
   MutexLock l(&mutex_);
-  WaitOngoingForceCOmpactionActive();
+  WaitOngoingForceCompactionActive();
   writers_.push_back(&w);
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
@@ -1329,7 +1329,7 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   w.done = false;
   w.stall_writer_queue = false;
   MutexLock l(&mutex_);
-  WaitOngoingForceCOmpactionActive();
+  WaitOngoingForceCompactionActive();
   writers_.push_back(&w);
   while (!w.done && &w != writers_.front()) {
     w.cv.Wait();
@@ -1703,7 +1703,7 @@ Status DestroyDB(const std::string& dbname, const Options& options) {
   }
   return result;
 }
-void DBImpl::WaitOngoingForceCOmpactionActive() {
+void DBImpl::WaitOngoingForceCompactionActive() {
   mutex_.AssertHeld();
   while (force_compaction_in_progress_ &&
          compaction_owner_thread_ != std::this_thread::get_id()) {
@@ -1725,7 +1725,7 @@ Status DBImpl::ForceFullCompaction() {
   };
 
   mutex_.Lock();
-  WaitOngoingForceCOmpactionActive();
+  WaitOngoingForceCompactionActive();
   writers_.push_back(&w);
   force_compaction_in_progress_ = true;
   compaction_owner_thread_ = std::this_thread::get_id();

@@ -164,7 +164,7 @@ class DBImpl : public DB {
   // threads other than owner thread blocked till done signal received
   // Used in getting iterator and makewriteroom -- making
   // database temporarily unavailable
-  void WaitOngoingForceCOmpactionActive() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void WaitOngoingForceCompactionActive() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   static void BGWork(void* db);
   void BackgroundCall();
   void BackgroundCompaction() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
