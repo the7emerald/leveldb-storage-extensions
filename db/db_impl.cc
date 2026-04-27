@@ -1182,9 +1182,9 @@ Status DBImpl::Get(const ReadOptions& options, const Slice& key,
   return s;
 }
 
-Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key,
-                    const Slice& end_key,
-                    std::vector<std::pair<std::string, std::string>>* result) {
+Status DBImpl::ScanImpl(
+    const ReadOptions& options, const Slice& start_key, const Slice& end_key,
+    std::vector<std::pair<std::string, std::string>>* result) {
   result->clear();
   if (user_comparator()->Compare(start_key, end_key) >= 0) {
     return Status::OK();
@@ -1198,6 +1198,16 @@ Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key,
   Status iteratorStatus = it->status();
   delete it;
   return iteratorStatus;
+}
+
+Status DBImpl::Scan(const ReadOptions& options, const Slice& start_key,
+                    const Slice& end_key,
+                    std::vector<std::pair<std::string, std::string>>* result) {
+  {
+    MutexLock l(&mutex_);
+    WaitOngoingForceCompactionActive();
+  }
+  return ScanImpl(options, start_key, end_key, result);
 }
 
 Iterator* DBImpl::NewIterator(const ReadOptions& options) {
@@ -1268,7 +1278,7 @@ Status DBImpl::DeleteRange(const WriteOptions& options, const Slice& start_key,
 
   // Do the scan and get the keys.
   std::vector<std::pair<std::string, std::string>> scan_result;
-  Status status = Scan(ReadOptions(), start_key, end_key, &scan_result);
+  Status status = ScanImpl(ReadOptions(), start_key, end_key, &scan_result);
   // create a write batch
   WriteBatch batch;
   if (status.ok()) {
