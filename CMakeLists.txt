@@ -32,6 +32,7 @@ endif (WIN32)
 
 option(LEVELDB_BUILD_TESTS "Build LevelDB's unit tests" ON)
 option(LEVELDB_BUILD_BENCHMARKS "Build LevelDB's benchmarks" ON)
+option(LEVELDB_BUILD_EXAMPLES "Build the storage extension example" OFF)
 option(LEVELDB_INSTALL "Install LevelDB's header and library" ON)
 
 include(CheckIncludeFile)
@@ -467,6 +468,11 @@ int main() {
     target_link_libraries(db_bench_tree_db kyotocabinet)
   endif(HAVE_KYOTOCABINET)
 endif(LEVELDB_BUILD_BENCHMARKS)
+
+if(LEVELDB_BUILD_EXAMPLES)
+  add_executable(range_operations "examples/range_operations.cc")
+  target_link_libraries(range_operations leveldb)
+endif(LEVELDB_BUILD_EXAMPLES)
 
 if(LEVELDB_INSTALL)
   install(TARGETS leveldb

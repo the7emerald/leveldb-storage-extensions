@@ -1,246 +1,121 @@
-LevelDB is a fast key-value storage library written at Google that provides an ordered mapping from string keys to string values.
+# LevelDB Storage Extensions
 
-> **This repository is receiving very limited maintenance. We will only review the following types of changes.**
->
-> * Fixes for critical bugs, such as data loss or memory corruption
-> * Changes absolutely needed by internally supported leveldb clients. These typically fix breakage introduced by a language/standard library/OS update
+A C++ storage engine project for **COP290: Design Practices**, Assignment 3 at
+IIT Delhi. Built on Google's LevelDB, it adds range scans, range deletion, and
+an explicit full-compaction operation while reusing the existing iterator,
+write-ahead log, writer queue, and compaction machinery.
 
-[![ci](https://github.com/google/leveldb/actions/workflows/build.yml/badge.svg)](https://github.com/google/leveldb/actions/workflows/build.yml)
+Coursework by **Harit Mangal and Suhani Bansal**.
 
-Authors: Sanjay Ghemawat (sanjay@google.com) and Jeff Dean (jeff@google.com)
+The [24-page design report](doc/cop290-a3-design-report.pdf) explains the original
+read/write paths, iterator behavior, compaction, the new APIs, synchronization
+decisions, and the evaluation performed for the assignment.
 
-# Features
+## What we implemented
 
-  * Keys and values are arbitrary byte arrays.
-  * Data is stored sorted by key.
-  * Callers can provide a custom comparison function to override the sort order.
-  * The basic operations are `Put(key,value)`, `Get(key)`, `Delete(key)`.
-  * Multiple changes can be made in one atomic batch.
-  * Users can create a transient snapshot to get a consistent view of data.
-  * Forward and backward iteration is supported over the data.
-  * Data is automatically compressed using the [Snappy compression library](https://google.github.io/snappy/), but [Zstd compression](https://facebook.github.io/zstd/) is also supported.
-  * External activity (file system operations etc.) is relayed through a virtual interface so users can customize the operating system interactions.
+| C++ API | Behavior | Design approach |
+| --- | --- | --- |
+| `Scan(options, start, end, &result)` | Copies visible key/value pairs in `[start, end)` into a vector, ordered by the configured comparator. Supports `ReadOptions::snapshot`. | Reuses LevelDB's iterator and version/deletion filtering. |
+| `DeleteRange(options, start, end)` | Deletes the currently visible keys in `[start, end)`. Equal or reversed bounds are a successful no-op. | Reserves a position in the writer queue, scans the range, and commits a batch of per-key tombstones through the WAL and memtable. |
+| `ForceFullCompaction()` | Synchronously flushes/compacts the full key space and prints compaction counts, file counts, and byte totals to standard error. | Coordinates foreground operations with a condition variable and computes deltas from per-level compaction statistics. |
 
-# Documentation
+Both range operations use the database comparator. Range deletion materializes
+keys and values before building its deletion batch; it does not introduce a new
+range-tombstone format. Memory use and writer stalls can therefore grow with the
+range size. `Scan` also materializes its full result; use `NewIterator` when a
+streaming interface is preferable.
 
-  [LevelDB library documentation](https://github.com/google/leveldb/blob/main/doc/index.md) is online and bundled with the source code.
+The synchronization changes include a writer-queue barrier that prevents batch
+grouping across exclusive operations, and waits in `Get`, `Write`, `DeleteRange`,
+and the public `Scan` entry point during forced compaction. Internal scan and
+iterator helpers stay available to queued work so those waits do not create a
+circular dependency. See the report for the design rationale and limitations.
 
-# Limitations
+## Build and test
 
-  * This is not a SQL database.  It does not have a relational data model, it does not support SQL queries, and it has no support for indexes.
-  * Only a single process (possibly multi-threaded) can access a particular database at a time.
-  * There is no client-server support builtin to the library.  An application that needs such support will have to wrap their own server around the library.
+Requirements: a C++17 compiler, CMake **3.22 or newer**, Git, and a build tool
+such as Make. GoogleTest and Google Benchmark are pinned Git submodules.
+Snappy, Zstd, CRC32C, and tcmalloc are optional and detected by CMake.
 
-# Getting the Source
-
-```bash
-git clone --recurse-submodules https://github.com/google/leveldb.git
+```sh
+git clone --recurse-submodules https://github.com/the7emerald/leveldb-storage-extensions.git
+cd leveldb-storage-extensions
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DLEVELDB_BUILD_EXAMPLES=ON
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
 ```
 
-# Building
+For an existing clone, run `git submodule update --init --recursive` first.
+For a Release build, replace `Debug` with `Release`. To omit benchmark binaries,
+add `-DLEVELDB_BUILD_BENCHMARKS=OFF` at configuration time. The commands above
+describe the Linux/POSIX build verified for this repository.
 
-This project supports [CMake](https://cmake.org/) out of the box.
+To run a smaller benchmark workload after building with the defaults:
 
-### Build for POSIX
-
-Quick start:
-
-```bash
-mkdir -p build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release .. && cmake --build .
+```sh
+./build/db_bench --benchmarks=fillseq,readrandom --num=10000
 ```
 
-### Building for Windows
+## Usage
 
-First generate the Visual Studio 2017 project/solution files:
+This is an embedded library: an application opens a database directory and calls
+the C++ API. It has no standalone database server or SQL interface. The added
+operations are declared in [include/leveldb/db.h](include/leveldb/db.h); the C API
+has not been extended with wrappers for them.
 
-```cmd
-mkdir build
-cd build
-cmake -G "Visual Studio 15" ..
-```
-The default default will build for x86. For 64-bit run:
+The [range operations example](examples/range_operations.cc) opens a database,
+writes three keys, scans two of them, deletes that range, and runs full compaction.
+After building with `LEVELDB_BUILD_EXAMPLES=ON`, run it on Linux with:
 
-```cmd
-cmake -G "Visual Studio 15 Win64" ..
-```
-
-To compile the Windows solution from the command-line:
-
-```cmd
-devenv /build Debug leveldb.sln
+```sh
+./build/range_operations "$(mktemp -d)/example-db"
 ```
 
-or open leveldb.sln in Visual Studio and build from within.
+For applications using CMake, link against the `leveldb` target to inherit its
+include paths and detected library dependencies, as the example target does.
 
-Please see the CMake documentation and `CMakeLists.txt` for more advanced usage.
+The example prints `user:001 = Ada` and `user:002 = Grace`, followed by the
+compaction summary on standard error. It leaves `user:003` in the database.
+Use a disposable directory: the example intentionally writes and deletes data.
 
-# Contributing to the leveldb Project
+## Documentation and layout
 
-> **This repository is receiving very limited maintenance. We will only review the following types of changes.**
->
-> * Bug fixes
-> * Changes absolutely needed by internally supported leveldb clients. These typically fix breakage introduced by a language/standard library/OS update
+| Path | Contents |
+| --- | --- |
+| [Design report](doc/cop290-a3-design-report.pdf) | Complete assignment report, including design decisions and reported evaluation. |
+| [Scan notes](doc/scan.md), [range-delete notes](doc/delete-range.md) | Implementation walkthroughs checked against this checkout. |
+| [Upstream guide](doc/index.md), [implementation overview](doc/impl.md) | Original LevelDB usage and storage internals. |
+| `include/leveldb/` | Public library headers. |
+| `db/`, `table/`, `util/` | Database implementation, SSTables, utilities, and tests. |
+| `port/`, `helpers/`, `cmake/` | Platform support, in-memory environment, and build support. |
+| `benchmarks/`, `third_party/` | Benchmark programs and pinned test/benchmark dependencies. |
+| `examples/` | Small C++ example of the added operations. |
 
-The leveldb project welcomes contributions. leveldb's primary goal is to be
-a reliable and fast key/value store. Changes that are in line with the
-features/limitations outlined above, and meet the requirements below,
-will be considered.
+## Project status
 
-Contribution requirements:
+This repository preserves an academic extension of LevelDB, rather than a
+production-supported release. Its focus is understanding and extending the
+storage engine's existing design. The source layout and original commit history
+are retained.
 
-1. **Tested platforms only**. We _generally_ will only accept changes for
-   platforms that are compiled and tested. This means POSIX (for Linux and
-   macOS) or Windows. Very small changes will sometimes be accepted, but
-   consider that more of an exception than the rule.
+The existing CMake test targets are `leveldb_tests`, `c_test`, and
+`env_posix_test` on POSIX (`env_windows_test` on Windows). Some upstream test
+sources are excluded in the inherited CMake configuration. The report describes
+additional API and concurrency tests from the assignment, but those test cases
+are **not present in this checkout**. Passing the available suite and running
+the example do not establish those concurrency guarantees. The inherited CI
+workflow defines a broader platform matrix; local verification is Linux only.
 
-2. **Stable API**. We strive very hard to maintain a stable API. Changes that
-   require changes for projects using leveldb _might_ be rejected without
-   sufficient benefit to the project.
+LevelDB's usual constraints still apply: one process may open a database at a
+time, multiple threads may share a DB instance, and there is no built-in
+client/server layer. The new pure virtual methods also require updates to any
+external `DB` subclasses.
 
-3. **Tests**: All changes must be accompanied by a new (or changed) test, or
-   a sufficient explanation as to why a new (or changed) test is not required.
+## Attribution and license
 
-4. **Consistent Style**: This project conforms to the
-   [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html).
-   To ensure your changes are properly formatted please run:
-
-   ```
-   clang-format -i --style=file <file>
-   ```
-
-We are unlikely to accept contributions to the build configuration files, such
-as `CMakeLists.txt`. We are focused on maintaining a build configuration that
-allows us to test that the project works in a few supported configurations
-inside Google. We are not currently interested in supporting other requirements,
-such as different operating systems, compilers, or build systems.
-
-## Submitting a Pull Request
-
-Before any pull request will be accepted the author must first sign a
-Contributor License Agreement (CLA) at https://cla.developers.google.com/.
-
-In order to keep the commit timeline linear
-[squash](https://git-scm.com/book/en/v2/Git-Tools-Rewriting-History#Squashing-Commits)
-your changes down to a single commit and [rebase](https://git-scm.com/docs/git-rebase)
-on google/leveldb/main. This keeps the commit timeline linear and more easily sync'ed
-with the internal repository at Google. More information at GitHub's
-[About Git rebase](https://help.github.com/articles/about-git-rebase/) page.
-
-# Performance
-
-Here is a performance report (with explanations) from the run of the
-included db_bench program.  The results are somewhat noisy, but should
-be enough to get a ballpark performance estimate.
-
-## Setup
-
-We use a database with a million entries.  Each entry has a 16 byte
-key, and a 100 byte value.  Values used by the benchmark compress to
-about half their original size.
-
-    LevelDB:    version 1.1
-    Date:       Sun May  1 12:11:26 2011
-    CPU:        4 x Intel(R) Core(TM)2 Quad CPU    Q6600  @ 2.40GHz
-    CPUCache:   4096 KB
-    Keys:       16 bytes each
-    Values:     100 bytes each (50 bytes after compression)
-    Entries:    1000000
-    Raw Size:   110.6 MB (estimated)
-    File Size:  62.9 MB (estimated)
-
-## Write performance
-
-The "fill" benchmarks create a brand new database, in either
-sequential, or random order.  The "fillsync" benchmark flushes data
-from the operating system to the disk after every operation; the other
-write operations leave the data sitting in the operating system buffer
-cache for a while.  The "overwrite" benchmark does random writes that
-update existing keys in the database.
-
-    fillseq      :       1.765 micros/op;   62.7 MB/s
-    fillsync     :     268.409 micros/op;    0.4 MB/s (10000 ops)
-    fillrandom   :       2.460 micros/op;   45.0 MB/s
-    overwrite    :       2.380 micros/op;   46.5 MB/s
-
-Each "op" above corresponds to a write of a single key/value pair.
-I.e., a random write benchmark goes at approximately 400,000 writes per second.
-
-Each "fillsync" operation costs much less (0.3 millisecond)
-than a disk seek (typically 10 milliseconds).  We suspect that this is
-because the hard disk itself is buffering the update in its memory and
-responding before the data has been written to the platter.  This may
-or may not be safe based on whether or not the hard disk has enough
-power to save its memory in the event of a power failure.
-
-## Read performance
-
-We list the performance of reading sequentially in both the forward
-and reverse direction, and also the performance of a random lookup.
-Note that the database created by the benchmark is quite small.
-Therefore the report characterizes the performance of leveldb when the
-working set fits in memory.  The cost of reading a piece of data that
-is not present in the operating system buffer cache will be dominated
-by the one or two disk seeks needed to fetch the data from disk.
-Write performance will be mostly unaffected by whether or not the
-working set fits in memory.
-
-    readrandom  : 16.677 micros/op;  (approximately 60,000 reads per second)
-    readseq     :  0.476 micros/op;  232.3 MB/s
-    readreverse :  0.724 micros/op;  152.9 MB/s
-
-LevelDB compacts its underlying storage data in the background to
-improve read performance.  The results listed above were done
-immediately after a lot of random writes.  The results after
-compactions (which are usually triggered automatically) are better.
-
-    readrandom  : 11.602 micros/op;  (approximately 85,000 reads per second)
-    readseq     :  0.423 micros/op;  261.8 MB/s
-    readreverse :  0.663 micros/op;  166.9 MB/s
-
-Some of the high cost of reads comes from repeated decompression of blocks
-read from disk.  If we supply enough cache to the leveldb so it can hold the
-uncompressed blocks in memory, the read performance improves again:
-
-    readrandom  : 9.775 micros/op;  (approximately 100,000 reads per second before compaction)
-    readrandom  : 5.215 micros/op;  (approximately 190,000 reads per second after compaction)
-
-## Repository contents
-
-See [doc/index.md](doc/index.md) for more explanation. See
-[doc/impl.md](doc/impl.md) for a brief overview of the implementation.
-
-The public interface is in include/leveldb/*.h.  Callers should not include or
-rely on the details of any other header files in this package.  Those
-internal APIs may be changed without warning.
-
-Guide to header files:
-
-* **include/leveldb/db.h**: Main interface to the DB: Start here.
-
-* **include/leveldb/options.h**: Control over the behavior of an entire database,
-and also control over the behavior of individual reads and writes.
-
-* **include/leveldb/comparator.h**: Abstraction for user-specified comparison function.
-If you want just bytewise comparison of keys, you can use the default
-comparator, but clients can write their own comparator implementations if they
-want custom ordering (e.g. to handle different character encodings, etc.).
-
-* **include/leveldb/iterator.h**: Interface for iterating over data. You can get
-an iterator from a DB object.
-
-* **include/leveldb/write_batch.h**: Interface for atomically applying multiple
-updates to a database.
-
-* **include/leveldb/slice.h**: A simple module for maintaining a pointer and a
-length into some other byte array.
-
-* **include/leveldb/status.h**: Status is returned from many of the public interfaces
-and is used to report success and various kinds of errors.
-
-* **include/leveldb/env.h**:
-Abstraction of the OS environment.  A posix implementation of this interface is
-in util/env_posix.cc.
-
-* **include/leveldb/table.h, include/leveldb/table_builder.h**: Lower-level modules that most
-clients probably won't use directly.
+Based on Google's LevelDB, originally authored by Sanjay Ghemawat and Jeff Dean.
+The original [AUTHORS](AUTHORS), copyright notices, and BSD-style
+[LICENSE](LICENSE) are retained. The [original upstream README](doc/upstream-readme.md)
+is preserved for provenance; its historical benchmarks and maintenance policy
+describe upstream LevelDB, not this coursework. Third-party submodules retain
+their respective licenses.

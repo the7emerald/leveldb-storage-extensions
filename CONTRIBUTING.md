@@ -1,31 +1,14 @@
-# How to Contribute
+# Contributing
 
-We'd love to accept your patches and contributions to this project. There are
-just a few small guidelines you need to follow.
+This repository is a COP290 coursework extension of LevelDB. Start with the
+[README](README.md) and [design report](doc/cop290-a3-design-report.pdf) to
+understand the added APIs and their verification limits.
 
-## Contributor License Agreement
+For proposed changes, explain the behavior being changed and the reason for it.
+Keep changes focused, preserve the existing C++ style, and add meaningful tests
+for changes to storage behavior or synchronization. Run the build and CTest
+commands in the README and include the results with a pull request.
 
-Contributions to this project must be accompanied by a Contributor License
-Agreement. You (or your employer) retain the copyright to your contribution;
-this simply gives us permission to use and redistribute your contributions as
-part of the project. Head over to <https://cla.developers.google.com/> to see
-your current agreements on file or to sign a new one.
-
-You generally only need to submit a CLA once, so if you've already submitted one
-(even if it was for a different project), you probably don't need to do it
-again.
-
-## Code Reviews
-
-All submissions, including submissions by project members, require review. We
-use GitHub pull requests for this purpose. Consult
-[GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
-information on using pull requests.
-
-See [the README](README.md#contributing-to-the-leveldb-project) for areas
-where we are likely to accept external contributions.
-
-## Community Guidelines
-
-This project follows [Google's Open Source Community
-Guidelines](https://opensource.google/conduct/).
+The [upstream contribution guide](doc/upstream-contributing.md) is retained for
+reference. Its Google CLA and submission requirements describe contributions
+to Google's LevelDB repository.
